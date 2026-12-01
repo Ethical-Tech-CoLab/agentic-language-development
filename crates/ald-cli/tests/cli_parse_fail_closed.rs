@@ -318,7 +318,7 @@ fn run_rejects_malformed_runtime_environment() {
     let args = base_run_args(&manifest, &root);
     let out = ala()
         .args(&args)
-        .env("ALD_DTSF_PORT", "not-a-port")
+        .env("ALD_LOG_LEVEL", "not-a-level")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));

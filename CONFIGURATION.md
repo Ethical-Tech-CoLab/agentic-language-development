@@ -98,32 +98,25 @@ absent or empty.
 
 | Variable | Type | Default |
 |---|---|---|
-| `ALD_DTSF_PORT` | Positive integer (1–65535) | `4123` |
-| `ALD_TWIN_PACKS_DIR` | Path | `./twin-packs` |
 | `ALD_DEPLOYMENT_MODE` | `prototype` or `research-grade` | `prototype` |
 | `ALD_EVIDENCE_DIR` | Path | `./evidence` |
 | `ALD_DATABASE_PATH` | Path | `./evidence/evidence.sqlite` |
-| `ALD_SIGNER_SEEDS_FILE` | Path (optional) | none |
 | `ALD_LOG_LEVEL` | `debug`, `info`, `warn`, or `error` | `info` |
-| `ALD_ANCHOR_CLASS` | String | `simulated` |
-| `ALD_BASE_NETWORK` | String | `base-sepolia` |
-| `ALD_BASE_RPC_URL_FILE` | Path (optional) | none |
-| `ALD_ANCHOR_KEY_FILE` | Path (optional) | none |
 
-Invalid ports, deployment modes, and log levels fail loading with a
-named error instead of falling back silently.
+Invalid deployment modes and log levels fail loading with a
+named error instead of falling back silently. Unknown variables
+are ignored: the contract covers only the keys above.
 
 ## Secret handling
 
 - Secret values never appear directly in environment variables.
   `load_runtime_environment` rejects `ALD_RUN_SIGNER_SEEDS_JSON`,
-  `ALD_BASE_RPC_URL`, and `ALD_ANCHOR_KEY` outright; supply the
-  corresponding `*_FILE` paths instead, materialized by `fort` in
-  files mode.
+  `ALD_BASE_RPC_URL`, and `ALD_ANCHOR_KEY` outright. Those names are
+  retained as a fail-closed guard for embedder hosts: a direct secret
+  value in the process environment exits 2 before any write. No dyad
+  run reads a secret, a wallet, or an RPC credential.
 - Do not commit `.env` files; the repository ignores `.env` and
   `.env.*`.
-- The default anchor class is `simulated`: no wallet, RPC credential,
-  or chain transaction is used by any dyad run.
 - Evidence artifacts contain no secret material: seeds derive case
   streams and are recorded only through their public derivation
   inputs (cohort, kind, index, role, partition).
