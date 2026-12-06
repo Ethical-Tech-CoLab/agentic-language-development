@@ -9,6 +9,13 @@ pub const JOURNAL_DOMAIN: &str = "ala-journal-entry-v1";
 /// verification).
 const JOURNAL_CHAIN_FIELDS: [&str; 3] = ["seq", "previousHash", "entryHash"];
 
+/// Serializes journal appends within this process. An append verifies the
+/// whole chain and then writes the next line; without one lock over both
+/// steps, two concurrent dyads (see `ala run-batch`) would read the same
+/// head and fork `seq`. Cross-process writers remain unsupported: parallel
+/// execution goes through one batch process.
+static JOURNAL_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Verify every line of an existing journal and return the next `seq` plus
 /// the head `entryHash` to link. A missing journal is the empty chain
 /// (`(0, GENESIS_HASH)`). Any violation — non-JSON line, missing chain
@@ -116,6 +123,9 @@ pub(crate) fn journal_append(
     mut body: serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, OrchestratorError> {
     use std::io::Write as _;
+    let _guard = JOURNAL_APPEND_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (seq, prev) = verify_journal_chain(journal_path)?;
     if !std::path::Path::new(journal_path).exists() {
         if let Some(parent) = std::path::Path::new(journal_path).parent() {

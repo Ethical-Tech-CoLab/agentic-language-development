@@ -1,16 +1,17 @@
 //! `ala` — the single ALD command-line interface.
 //!
-//! Single entry point for every ALA operation: `ala run`,
+//! Single entry point for every ALA operation: `ala run`, `ala run-batch`,
 //! `ala analyze select|score`, `ala verify`, `ala manifest`.
 
 use ald_hashing::{canonical_json, hash_canonical};
 
 fn usage() -> ! {
-    eprintln!("usage: ala <run|analyze|verify|manifest|journal> [args...]");
+    eprintln!("usage: ala <run|run-batch|analyze|verify|manifest|journal> [args...]");
     eprintln!("  ala run --manifest <path> --cohort <C> --kind <K> --index <N> --evidence-root <dir> [--treatment-batch-version N] [--protocol-version N]");
     eprintln!("        [--training-interactions-per-direction N] [--learning-mode joint|none|receiver-only]");
     eprintln!("        [--drop-probability NUM/DEN] [--active-sender-tokens 8|16|32] [--held-out-types 12,13,14,15]");
-    eprintln!("  ala analyze select|score --dyad <dir>... --cohort <C> --out <path> [--selection <path>] [--coverage F] [--bootstrap-seed S] [--bootstrap-resamples N] [--attempted N]");
+    eprintln!("  ala run-batch --manifest <path> --cohort <C> --kind <K> --indices <N|N-M|N,M,...> --evidence-root <dir> [--jobs N] (run flags otherwise as `run`)");
+    eprintln!("  ala analyze select|score --dyad <dir>... --cohort <C> --out <path> [--selection <path>] [--coverage F] [--bootstrap-seed S] [--bootstrap-resamples N] [--attempted N] [--jobs N]");
     eprintln!("  ala verify <evidence.sqlite>");
     eprintln!("  ala manifest --protocol-version <1|2>");
     std::process::exit(2);
@@ -53,6 +54,85 @@ fn arg_f64_strict(args: &[String], what: &str, name: &str, default: f64) -> f64 
             .unwrap_or_else(|_| bad_number(what, name, &v, "f64")),
     }
 }
+/// Default worker count. Dyads are I/O-heavy (a SQLite evidence store
+/// plus ten artifact files each), and on the reference 30-core host
+/// wall time bottoms out near 8 workers (30 standard dyads: 7.0s at 1
+/// job, 1.6s at 8, 4.9s at 30 with system time exploding). Compute-heavy
+/// development workloads keep scaling past 8, so `--jobs` overrides.
+fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
+fn parse_jobs(args: &[String], what: &str) -> usize {
+    match arg(args, "--jobs") {
+        None => default_jobs(),
+        Some(v) => {
+            let n: usize = v
+                .parse()
+                .unwrap_or_else(|_| bad_number(what, "--jobs", &v, "positive usize"));
+            if n == 0 {
+                bad_number(what, "--jobs", &v, "positive usize");
+            }
+            n
+        }
+    }
+}
+
+/// Map `f` over `items` on `jobs` scoped threads, returning results in
+/// input order. Work is claimed through one atomic counter, so a slow
+/// item never strands its chunk. Jobs of 1 (or a single item) take the
+/// plain serial path. CPU-bound items here are whole dyads, so threads
+/// need no runtime and no extra dependency.
+fn parallel_map<T, R, F>(items: &[T], jobs: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if jobs <= 1 || items.len() <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let r = f(&items[i]);
+                // INVARIANT: each slot is written by exactly one worker
+                // (its index comes from the atomic counter), so the lock
+                // is uncontended and cannot be poisoned by a peer write.
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        // INVARIANT: the scope joined every worker, and every index below
+        // items.len() was claimed exactly once, so every slot holds Some.
+        .map(|m| m.into_inner().unwrap().unwrap())
+        .collect()
+}
+
+/// One computed role selection: record (before its lock hash), dyad id,
+/// role, and selected predictor id.
+type SelectUnit = Result<
+    (
+        serde_json::Map<String, serde_json::Value>,
+        String,
+        String,
+        String,
+    ),
+    String,
+>;
+
+/// One scored dyad: primary, Brier and success contrast vectors in
+/// `CONTRAST_IDS` order, and the per-dyad score document.
+type ScoreUnit = Result<(f64, Vec<f64>, Vec<f64>, serde_json::Value), String>;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,6 +141,7 @@ fn main() {
     }
     match args[0].as_str() {
         "run" => cmd_run(&args[1..]),
+        "run-batch" => cmd_run_batch(&args[1..]),
         "analyze" => cmd_analyze(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "manifest" => cmd_manifest(&args[1..]),
@@ -72,6 +153,43 @@ fn main() {
 fn inventory() -> Vec<String> {
     // Frozen 32-token inventory (fixedTokenInventory).
     (0..32).map(|i| format!("tok{i:02}")).collect()
+}
+
+/// Validate the process environment against the embedder contract:
+/// malformed values or direct secret values fail closed here. Any run
+/// itself still takes only explicit flags.
+fn validate_runtime_env(what: &str) {
+    let process_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let _runtime_env = ald_config::load_runtime_environment(&process_env).unwrap_or_else(|e| {
+        eprintln!("ala {what}: invalid runtime environment: {e}");
+        std::process::exit(2);
+    });
+}
+
+/// Build one dyad request from the shared `run`/`run-batch` flags.
+fn dyad_request(
+    args: &[String],
+    what: &str,
+    index: u32,
+    development: Option<ald_orchestrator::DevelopmentOptions>,
+) -> ald_orchestrator::DyadRequest {
+    let protocol_version = arg_u32_strict(args, what, "--protocol-version", 2);
+    if protocol_version != 1 && protocol_version != 2 {
+        eprintln!(
+            "ala {what}: invalid value {protocol_version} for --protocol-version: expected 1 or 2"
+        );
+        usage();
+    }
+    ald_orchestrator::DyadRequest {
+        manifest_path: arg(args, "--manifest").unwrap_or_else(|| usage()),
+        cohort: arg(args, "--cohort").unwrap_or_else(|| usage()),
+        kind: arg(args, "--kind").unwrap_or_else(|| usage()),
+        index,
+        evidence_root: arg(args, "--evidence-root").unwrap_or_else(|| usage()),
+        treatment_batch_version: arg_u32_strict(args, what, "--treatment-batch-version", 2),
+        protocol_version,
+        development,
+    }
 }
 
 fn cmd_run(args: &[String]) {
@@ -91,38 +209,15 @@ fn cmd_run(args: &[String]) {
     ];
     reject_stray_args(args, "run", RUN_FLAGS);
     reject_duplicate_flags(args, "run", RUN_FLAGS);
-    // Validate the process environment against the embedder contract before
-    // anything else: malformed values or direct secret values fail closed
-    // here. The run itself still takes only explicit flags.
-    let process_env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let _runtime_env = ald_config::load_runtime_environment(&process_env).unwrap_or_else(|e| {
-        eprintln!("ala run: invalid runtime environment: {e}");
-        std::process::exit(2);
-    });
-    let development = parse_development_options(args);
+    validate_runtime_env("run");
+    let development = parse_development_options(args, "run");
     let index: u32 = match arg(args, "--index") {
         None => usage(),
         Some(v) => v
             .parse()
             .unwrap_or_else(|_| bad_number("run", "--index", &v, "u32")),
     };
-    let protocol_version = arg_u32_strict(args, "run", "--protocol-version", 2);
-    if protocol_version != 1 && protocol_version != 2 {
-        eprintln!(
-            "ala run: invalid value {protocol_version} for --protocol-version: expected 1 or 2"
-        );
-        usage();
-    }
-    let req = ald_orchestrator::DyadRequest {
-        manifest_path: arg(args, "--manifest").unwrap_or_else(|| usage()),
-        cohort: arg(args, "--cohort").unwrap_or_else(|| usage()),
-        kind: arg(args, "--kind").unwrap_or_else(|| usage()),
-        index,
-        evidence_root: arg(args, "--evidence-root").unwrap_or_else(|| usage()),
-        treatment_batch_version: arg_u32_strict(args, "run", "--treatment-batch-version", 2),
-        protocol_version,
-        development,
-    };
+    let req = dyad_request(args, "run", index, development);
     match ald_orchestrator::run_dyad(&req, &inventory()) {
         Ok(receipt) => {
             // INVARIANT: serializing the receipt struct cannot fail
@@ -136,10 +231,114 @@ fn cmd_run(args: &[String]) {
     }
 }
 
+/// Parse `--indices`: comma list of `N` and inclusive `N-M` ranges.
+/// Sorted ascending; empty, malformed, oversized, or duplicate indices
+/// exit 2 before any dyad starts, so a bad spec leaves no partial batch.
+fn parse_indices(spec: &str) -> Vec<u32> {
+    let bad = || -> ! {
+        eprintln!(
+            "ala run-batch: invalid --indices {spec:?}: expected N, N-M, or a comma list of those (each 0..=9999)"
+        );
+        usage();
+    };
+    let mut out: Vec<u32> = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            bad();
+        }
+        match part.split_once('-') {
+            None => out.push(part.parse().unwrap_or_else(|_| bad())),
+            Some((a, b)) => {
+                let lo: u32 = a.parse().unwrap_or_else(|_| bad());
+                let hi: u32 = b.parse().unwrap_or_else(|_| bad());
+                if hi < lo {
+                    bad();
+                }
+                out.extend(lo..=hi);
+            }
+        }
+    }
+    if out.is_empty() || out.iter().any(|&i| i > 9999) {
+        bad();
+    }
+    out.sort_unstable();
+    if out.windows(2).any(|w| w[0] == w[1]) {
+        eprintln!("ala run-batch: duplicate index in --indices {spec:?}");
+        std::process::exit(2);
+    }
+    out
+}
+
+/// Run a set of fully independent dyads on a thread pool. Each dyad runs
+/// the identical `run_dyad` path as `ala run`, so per-dyad artifacts are
+/// byte-identical to serial runs; only receipt wall times and root
+/// journal interleaving differ. Journal appends are serialized inside
+/// the orchestrator, so the hash chain stays valid. Every dyad is
+/// attempted; failures are reported per index and summed into exit 1.
+fn cmd_run_batch(args: &[String]) {
+    const BATCH_FLAGS: &[&str] = &[
+        "--manifest",
+        "--cohort",
+        "--kind",
+        "--indices",
+        "--evidence-root",
+        "--jobs",
+        "--treatment-batch-version",
+        "--protocol-version",
+        "--training-interactions-per-direction",
+        "--learning-mode",
+        "--drop-probability",
+        "--active-sender-tokens",
+        "--held-out-types",
+    ];
+    reject_stray_args(args, "run-batch", BATCH_FLAGS);
+    reject_duplicate_flags(args, "run-batch", BATCH_FLAGS);
+    validate_runtime_env("run-batch");
+    let indices = parse_indices(&arg(args, "--indices").unwrap_or_else(|| usage()));
+    let jobs = parse_jobs(args, "run-batch");
+    let development = parse_development_options(args, "run-batch");
+    let requests: Vec<ald_orchestrator::DyadRequest> = indices
+        .iter()
+        .map(|&i| dyad_request(args, "run-batch", i, development.clone()))
+        .collect();
+    let inventory = inventory();
+    let results = parallel_map(&requests, jobs, |req| {
+        (
+            req.index,
+            ald_orchestrator::run_dyad(req, &inventory).map_err(|e| e.to_string()),
+        )
+    });
+    let mut failed = 0usize;
+    for (index, result) in &results {
+        match result {
+            Ok(receipt) => {
+                // INVARIANT: serializing the receipt struct cannot fail.
+                println!("{}", serde_json::to_string(receipt).unwrap());
+            }
+            Err(e) => {
+                eprintln!("ala run-batch: index {index} failed: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        eprintln!(
+            "BATCH FAILED: {failed} of {} dyad(s) failed, jobs {jobs}",
+            results.len()
+        );
+        std::process::exit(1);
+    }
+    println!("BATCH OK: {} dyad(s), jobs {jobs}", results.len());
+}
+
 /// Parse the development flags into requested [`ald_orchestrator::DevelopmentOptions`].
 /// Returns `None` when no development flag was passed. Malformed values exit
 /// 2 with a naming message; nothing falls back to a default silently.
-fn parse_development_options(args: &[String]) -> Option<ald_orchestrator::DevelopmentOptions> {
+fn parse_development_options(
+    args: &[String],
+    what: &str,
+) -> Option<ald_orchestrator::DevelopmentOptions> {
     let any = [
         "--training-interactions-per-direction",
         "--learning-mode",
@@ -153,7 +352,7 @@ fn parse_development_options(args: &[String]) -> Option<ald_orchestrator::Develo
         return None;
     }
     let bad = |e: ald_orchestrator::OrchestratorError| -> ! {
-        eprintln!("ala run: {e}");
+        eprintln!("ala {what}: {e}");
         std::process::exit(2);
     };
     Some(ald_orchestrator::DevelopmentOptions {
@@ -220,6 +419,7 @@ fn cmd_analyze(args: &[String]) {
             "--bootstrap-seed",
             "--bootstrap-resamples",
             "--attempted",
+            "--jobs",
         ],
     );
     let dyads: Vec<String> = args
@@ -233,9 +433,10 @@ fn cmd_analyze(args: &[String]) {
         eprintln!("ala analyze: at least one --dyad is required");
         std::process::exit(2);
     }
+    let jobs = parse_jobs(args, "analyze");
     match stage.as_str() {
-        "select" => cmd_select(&dyads, &cohort, &out),
-        "score" => cmd_score(args, &dyads, &cohort, &out),
+        "select" => cmd_select(&dyads, &cohort, &out, jobs),
+        "score" => cmd_score(args, &dyads, &cohort, &out, jobs),
         _ => usage(),
     }
 }
@@ -308,60 +509,74 @@ fn read_branch_probabilities(dir: &str, role: &str) -> Vec<ald_analysis::CasePro
 /// the lowest realized Brier on validation-selection wins (1e-12 tie
 /// tolerance, predictor list order), refit on all permitted folds. Each
 /// record's hash is printed for lock-in.
-fn cmd_select(dyads: &[String], cohort: &str, out: &str) {
+fn cmd_select(dyads: &[String], cohort: &str, out: &str, jobs: usize) {
     refuse_overwrite(out, "select");
     let inventory = inventory();
-    let mut records = Vec::new();
-    for d in dyads {
+    // Each (dyad, role) selection is independent: compute on the pool,
+    // then hash, print LOCK lines, and assemble in input order so the
+    // record file and stdout are byte-identical to the serial run.
+    let units: Vec<(usize, &str)> = dyads
+        .iter()
+        .enumerate()
+        .flat_map(|(di, _)| ald_analysis::ROLES.iter().map(move |r| (di, *r)))
+        .collect();
+    let computed: Vec<SelectUnit> = parallel_map(&units, jobs, |&(di, role)| {
+        let d = &dyads[di];
         let id = dyad_id(d);
-        for role in ald_analysis::ROLES {
-            let folds = read_role_folds(d, role);
-            let sel = ald_analysis::select_ordinary_predictor(
-                &inventory,
-                &folds.training,
-                &folds.validation_fit,
-                &folds.validation_selection,
-            )
-            .unwrap_or_else(|e| {
-                fail(&format!("ala analyze select: {id}/{role}: {e}"));
-            });
-            let mut briers = serde_json::Map::new();
-            for (pid, b) in &sel.validation_brier_by_predictor {
-                briers.insert(predictor_id_string(*pid), serde_json::json!(*b));
-            }
-            let mut record = serde_json::Map::new();
-            record.insert("dyad".to_string(), serde_json::json!(id));
-            record.insert("role".to_string(), serde_json::json!(role));
-            record.insert(
-                "selectedPredictorId".to_string(),
-                serde_json::json!(predictor_id_string(sel.selected)),
-            );
-            record.insert(
-                "validationBrierByPredictor".to_string(),
-                serde_json::Value::Object(briers),
-            );
-            record.insert(
-                "trainingCases".to_string(),
-                serde_json::json!(folds.training.len()),
-            );
-            record.insert(
-                "validationFitCases".to_string(),
-                serde_json::json!(folds.validation_fit.len()),
-            );
-            record.insert(
-                "validationSelectionCases".to_string(),
-                serde_json::json!(folds.validation_selection.len()),
-            );
-            record.insert("testCases".to_string(), serde_json::json!(folds.test.len()));
-            let h = hash_canonical(
-                "ala-lv-selection-v1",
-                &serde_json::Value::Object(record.clone()),
-            )
-            .unwrap_or_else(|e| fail(&format!("ala analyze select: hashing failed: {e}")));
-            println!("LOCK {id} {role} {} {h}", predictor_id_string(sel.selected));
-            record.insert("recordSha256".to_string(), serde_json::json!(h));
-            records.push(serde_json::Value::Object(record));
+        let folds = read_role_folds(d, role);
+        let sel = ald_analysis::select_ordinary_predictor(
+            &inventory,
+            &folds.training,
+            &folds.validation_fit,
+            &folds.validation_selection,
+        )
+        .map_err(|e| format!("ala analyze select: {id}/{role}: {e}"))?;
+        let mut briers = serde_json::Map::new();
+        for (pid, b) in &sel.validation_brier_by_predictor {
+            briers.insert(predictor_id_string(*pid), serde_json::json!(*b));
         }
+        let mut record = serde_json::Map::new();
+        record.insert("dyad".to_string(), serde_json::json!(id));
+        record.insert("role".to_string(), serde_json::json!(role));
+        record.insert(
+            "selectedPredictorId".to_string(),
+            serde_json::json!(predictor_id_string(sel.selected)),
+        );
+        record.insert(
+            "validationBrierByPredictor".to_string(),
+            serde_json::Value::Object(briers),
+        );
+        record.insert(
+            "trainingCases".to_string(),
+            serde_json::json!(folds.training.len()),
+        );
+        record.insert(
+            "validationFitCases".to_string(),
+            serde_json::json!(folds.validation_fit.len()),
+        );
+        record.insert(
+            "validationSelectionCases".to_string(),
+            serde_json::json!(folds.validation_selection.len()),
+        );
+        record.insert("testCases".to_string(), serde_json::json!(folds.test.len()));
+        Ok((
+            record,
+            id,
+            role.to_string(),
+            predictor_id_string(sel.selected),
+        ))
+    });
+    let mut records = Vec::new();
+    for unit in computed {
+        let (mut record, id, role, selected) = unit.unwrap_or_else(|e| fail(&e));
+        let h = hash_canonical(
+            "ala-lv-selection-v1",
+            &serde_json::Value::Object(record.clone()),
+        )
+        .unwrap_or_else(|e| fail(&format!("ala analyze select: hashing failed: {e}")));
+        println!("LOCK {id} {role} {selected} {h}");
+        record.insert("recordSha256".to_string(), serde_json::json!(h));
+        records.push(serde_json::Value::Object(record));
     }
     let doc = serde_json::json!({"stage": "select", "cohort": cohort, "records": records});
     // INVARIANT: serializing a String-keyed JSON value cannot fail.
@@ -376,7 +591,7 @@ fn cmd_select(dyads: &[String], cohort: &str, out: &str) {
 /// selection is re-verified role by role: scoring refuses to proceed when the
 /// recomputed winner disagrees with the locked record.
 #[allow(clippy::too_many_lines)] // straight-line scoring pipeline; splitting would obscure the stage order.
-fn cmd_score(args: &[String], dyads: &[String], cohort: &str, out: &str) {
+fn cmd_score(args: &[String], dyads: &[String], cohort: &str, out: &str, jobs: usize) {
     // Parse numbers BEFORE the overwrite guard so a malformed flag reports
     // exit 2 even when the out-path already exists.
     let coverage = arg_f64_strict(args, "analyze score", "--coverage", 0.975);
@@ -429,27 +644,17 @@ fn cmd_score(args: &[String], dyads: &[String], cohort: &str, out: &str) {
     }
 
     let inventory = inventory();
-    let mut primaries = Vec::with_capacity(dyads.len());
-    let mut per_contrast_brier: std::collections::BTreeMap<String, Vec<f64>> =
-        ald_analysis::CONTRAST_IDS
-            .iter()
-            .map(|c| (c.to_string(), Vec::new()))
-            .collect();
-    let mut per_contrast_success: std::collections::BTreeMap<String, Vec<f64>> =
-        ald_analysis::CONTRAST_IDS
-            .iter()
-            .map(|c| (c.to_string(), Vec::new()))
-            .collect();
-    let mut dyad_docs = Vec::with_capacity(dyads.len());
-
-    for d in dyads {
+    // Per-dyad scoring is independent: compute on the pool, then fold
+    // into the cohort aggregates in input order so primaries, contrast
+    // vectors, and dyad docs are identical to the serial run.
+    let computed: Vec<ScoreUnit> = parallel_map(dyads, jobs, |d| {
         let id = dyad_id(d);
         let folds: Vec<ald_analysis::dyad::RoleFolds> = ald_analysis::ROLES
             .iter()
             .map(|r| read_role_folds(d, r))
             .collect();
         let result = ald_analysis::analyze_dyad(&id, &folds, &inventory)
-            .unwrap_or_else(|e| fail(&format!("ala analyze score: {id}: {e}")));
+            .map_err(|e| format!("ala analyze score: {id}: {e}"))?;
         for role_result in &result.roles {
             let rec = locked(&id, &role_result.role);
             let want = rec
@@ -458,7 +663,7 @@ fn cmd_score(args: &[String], dyads: &[String], cohort: &str, out: &str) {
                 .unwrap_or("");
             let got = predictor_id_string(role_result.selected_predictor_id);
             if want != got {
-                fail(&format!(
+                return Err(format!(
                     "ala analyze score: {id}/{} selection mismatch: locked {want}, recomputed {got}",
                     role_result.role
                 ));
@@ -471,7 +676,7 @@ fn cmd_score(args: &[String], dyads: &[String], cohort: &str, out: &str) {
             let probs = read_branch_probabilities(d, role);
             cases.extend(
                 ald_analysis::branch_cases(&id, role, &probs)
-                    .unwrap_or_else(|e| fail(&format!("ala analyze score: {id}: {e}"))),
+                    .map_err(|e| format!("ala analyze score: {id}: {e}"))?,
             );
             for row in &f.test {
                 native_all.push(row.native_distribution.clone());
@@ -479,57 +684,69 @@ fn cmd_score(args: &[String], dyads: &[String], cohort: &str, out: &str) {
             }
         }
         let brier_contrasts = ald_analysis::brier_control_contrasts(&id, &cases)
-            .unwrap_or_else(|e| fail(&format!("ala analyze score: {id}: {e}")));
+            .map_err(|e| format!("ala analyze score: {id}: {e}"))?;
         let success_contrasts = ald_analysis::success_control_contrasts(&id, &cases)
-            .unwrap_or_else(|e| fail(&format!("ala analyze score: {id}: {e}")));
+            .map_err(|e| format!("ala analyze score: {id}: {e}"))?;
         let fid = ald_analysis::fidelity(&native_all, &replay_all)
-            .unwrap_or_else(|e| fail(&format!("ala analyze score: {id}: {e}")));
+            .map_err(|e| format!("ala analyze score: {id}: {e}"))?;
         for (name, map) in [("Brier", &brier_contrasts), ("success", &success_contrasts)] {
             for k in map.keys() {
                 if !ald_analysis::CONTRAST_IDS.contains(&k.as_str()) {
-                    fail(&format!(
+                    return Err(format!(
                         "ala analyze score: {id}: analysis returned unknown {name} contrast {k}"
                     ));
                 }
             }
         }
+        let mut brier_vec = Vec::with_capacity(ald_analysis::CONTRAST_IDS.len());
+        let mut success_vec = Vec::with_capacity(ald_analysis::CONTRAST_IDS.len());
         for cid in ald_analysis::CONTRAST_IDS {
-            let b = brier_contrasts.get(cid).unwrap_or_else(|| {
-                fail(&format!(
-                    "ala analyze score: {id}: analysis returned no Brier contrast for {cid}"
-                ));
-            });
-            per_contrast_brier
-                .get_mut(cid)
-                .unwrap_or_else(|| {
-                    fail(&format!(
-                        "ala analyze score: {id}: analysis returned unknown contrast {cid}"
-                    ));
-                })
-                .push(*b);
-            let s = success_contrasts.get(cid).unwrap_or_else(|| {
-                fail(&format!(
-                    "ala analyze score: {id}: analysis returned no success contrast for {cid}"
-                ));
-            });
-            per_contrast_success
-                .get_mut(cid)
-                .unwrap_or_else(|| {
-                    fail(&format!(
-                        "ala analyze score: {id}: analysis returned unknown contrast {cid}"
-                    ));
-                })
-                .push(*s);
+            brier_vec.push(*brier_contrasts.get(cid).ok_or_else(|| {
+                format!("ala analyze score: {id}: analysis returned no Brier contrast for {cid}")
+            })?);
+            success_vec.push(*success_contrasts.get(cid).ok_or_else(|| {
+                format!("ala analyze score: {id}: analysis returned no success contrast for {cid}")
+            })?);
         }
-        primaries.push(result.primary);
-        dyad_docs.push(serde_json::json!({
-            "dyad": id,
-            "primary": result.primary,
-            "roles": result.roles,
-            "brierContrasts": brier_contrasts,
-            "successContrasts": success_contrasts,
-            "fidelity": fid,
-        }));
+        Ok((
+            result.primary,
+            brier_vec,
+            success_vec,
+            serde_json::json!({
+                "dyad": id,
+                "primary": result.primary,
+                "roles": result.roles,
+                "brierContrasts": brier_contrasts,
+                "successContrasts": success_contrasts,
+                "fidelity": fid,
+            }),
+        ))
+    });
+
+    let mut primaries = Vec::with_capacity(dyads.len());
+    let mut per_contrast_brier: std::collections::BTreeMap<String, Vec<f64>> =
+        ald_analysis::CONTRAST_IDS
+            .iter()
+            .map(|c| (c.to_string(), Vec::new()))
+            .collect();
+    let mut per_contrast_success: std::collections::BTreeMap<String, Vec<f64>> =
+        ald_analysis::CONTRAST_IDS
+            .iter()
+            .map(|c| (c.to_string(), Vec::new()))
+            .collect();
+    let mut dyad_docs = Vec::with_capacity(dyads.len());
+    for unit in computed {
+        let (primary, brier_vec, success_vec, doc) = unit.unwrap_or_else(|e| fail(&e));
+        primaries.push(primary);
+        for (cid, b) in ald_analysis::CONTRAST_IDS.iter().zip(brier_vec.iter()) {
+            // INVARIANT: both maps were seeded from CONTRAST_IDS above,
+            // so every key exists.
+            per_contrast_brier.get_mut(*cid).unwrap().push(*b);
+        }
+        for (cid, s) in ald_analysis::CONTRAST_IDS.iter().zip(success_vec.iter()) {
+            per_contrast_success.get_mut(*cid).unwrap().push(*s);
+        }
+        dyad_docs.push(doc);
     }
 
     let iv = ald_analysis::dyad::cohort_interval(cohort, &primaries, coverage)
