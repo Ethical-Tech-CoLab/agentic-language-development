@@ -628,3 +628,36 @@ fn analyze_jobs_output_matches_serial() {
         "score output must not depend on jobs"
     );
 }
+
+#[test]
+fn run_batch_jobs_zero_uses_detected_cpus() {
+    let dir = scratch_dir("run-batch-jobs0");
+    let manifest = small_manifest(&dir);
+    let root = dir.join("evidence");
+    let mut args = run_args_at(&manifest, &root, "run-batch");
+    args.push("--indices".to_string());
+    args.push("0-1".to_string());
+    args.push("--jobs".to_string());
+    args.push("0".to_string());
+    let out = ala().args(&args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "jobs=0 batch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Portable assertion: the resolved worker count is whatever this
+    // machine reports at runtime, so require only a positive count.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let jobs: usize = stdout
+        .lines()
+        .find(|l| l.starts_with("BATCH OK"))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .expect("BATCH OK line must end with the resolved job count");
+    assert!(jobs >= 1, "resolved jobs must be positive, got {jobs}");
+    assert_eq!(
+        jobs,
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        "jobs=0 must resolve to every detected CPU"
+    );
+}

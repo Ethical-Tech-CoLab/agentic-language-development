@@ -54,26 +54,42 @@ fn arg_f64_strict(args: &[String], what: &str, name: &str, default: f64) -> f64 
             .unwrap_or_else(|_| bad_number(what, name, &v, "f64")),
     }
 }
-/// Default worker count. Dyads are I/O-heavy (a SQLite evidence store
-/// plus ten artifact files each), and on the reference 30-core host
-/// wall time bottoms out near 8 workers (30 standard dyads: 7.0s at 1
-/// job, 1.6s at 8, 4.9s at 30 with system time exploding). Compute-heavy
-/// development workloads keep scaling past 8, so `--jobs` overrides.
-fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+/// Every logical CPU the runtime reports for this process.
+/// `available_parallelism` is the portable std query: it respects OS
+/// affinity masks and, on Linux, cgroup CPU quotas, so containers and
+/// CI runners size themselves without flags. Detection failure (rare,
+/// exotic targets only) falls back to serial execution.
+fn detected_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
+/// Conservative portable default cap on workers. Dyads are I/O-heavy
+/// (a SQLite evidence store plus ten artifact files each), so past a
+/// host-dependent point filesystem contention eats the CPU gain: on one
+/// measured 30-core macOS host, 30 standard dyads took 7.0s at 1 job,
+/// 1.6s at 8, and 4.9s at 30. That knee moves with storage and OS, so
+/// the cap is a heuristic, never a promise. `--jobs N` always wins.
+const DEFAULT_JOB_CAP: usize = 8;
+
+fn default_jobs() -> usize {
+    detected_cpus().min(DEFAULT_JOB_CAP)
+}
+
+/// Resolve `--jobs`: absent takes the portable default above, `0` means
+/// every detected CPU (uncapped), and a positive value is used verbatim
+/// on any machine.
 fn parse_jobs(args: &[String], what: &str) -> usize {
     match arg(args, "--jobs") {
         None => default_jobs(),
         Some(v) => {
             let n: usize = v
                 .parse()
-                .unwrap_or_else(|_| bad_number(what, "--jobs", &v, "positive usize"));
+                .unwrap_or_else(|_| bad_number(what, "--jobs", &v, "usize (0 = all CPUs)"));
             if n == 0 {
-                bad_number(what, "--jobs", &v, "positive usize");
+                detected_cpus()
+            } else {
+                n
             }
-            n
         }
     }
 }

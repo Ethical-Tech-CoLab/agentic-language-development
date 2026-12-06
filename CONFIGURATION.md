@@ -47,10 +47,20 @@ process lock inside the orchestrator, which keeps the hash chain
 valid under `run-batch`. Concurrent separate `ala run` processes
 against one evidence root remain unsupported: parallel execution
 goes through one batch process.
-The 8-worker default is measured, not guessed: on a 30-core host,
-30 standard dyads take 7.0s at `--jobs 1`, 1.6s at `--jobs 8`, and
-4.9s at `--jobs 30`, where filesystem contention dominates. Raise
-`--jobs` for compute-heavy development workloads.
+Worker sizing is portable and runtime-derived. The pool uses only
+`std` threads (no OS-specific code, no extra dependency). The
+default is `min(detected CPUs, 8)`, where detection is the standard
+`available_parallelism` query: it respects affinity masks and, on
+Linux, cgroup CPU quotas, so laptops, servers, containers, and CI
+runners each size themselves. `--jobs 0` means every detected CPU
+with no cap; any positive `--jobs N` is used verbatim; `--jobs 1`
+is the serial schedule. The cap of 8 exists because dyads are
+I/O-heavy and filesystem contention eventually eats the CPU gain.
+Measured on one 30-core macOS host: 30 standard dyads took 7.0s at
+`--jobs 1`, 1.6s at `--jobs 8`, and 4.9s at `--jobs 30`. Treat
+those numbers as a single-host data point, not a rule for your
+machine; raise `--jobs` for compute-heavy development workloads or
+fast storage, lower it on throttled or shared filesystems.
 
 The canonical manifest is `protocols/ala-lv-execution-manifest.v2.json`
 (see `protocols/README.md` for why v1 is retained frozen). It must
