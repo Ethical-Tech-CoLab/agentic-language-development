@@ -1,10 +1,10 @@
 //! Learner adapters: one symmetric emergent agent policy.
 //!
 //! [`AgentPolicy`] owns BOTH a sender table and a receiver table,
-//! mirroring the unsupervised probe v4 (`/tmp/emerge_probe_v4.py`: two
-//! agents alternating roles, receiver never sees the true type, REINFORCE
-//! on the sampled candidate position; Brier advantage 0.52 @1500
-//! episodes/direction, 0.62 @3000/direction).
+//! mirroring the unsupervised probe v4: two agents alternating roles,
+//! receiver never sees the true type, REINFORCE on the sampled candidate
+//! position; Brier advantage 0.52 @1500 episodes/direction,
+//! 0.62 @3000/direction.
 //!
 //! Determinism conventions (shared with the orchestrator): floats that enter
 //! persisted artifacts go through [`stable_f64`] so bytes are

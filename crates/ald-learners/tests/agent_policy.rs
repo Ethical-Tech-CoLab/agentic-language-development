@@ -138,7 +138,7 @@ fn agent_policy_is_deterministic_per_seed() {
 
 #[test]
 fn agent_policies_co_train_unsupervised_like_probe_v4() {
-    // Exact mirror of /tmp/emerge_probe_v4.py: two agents alternate
+    // Exact mirror of the v4 probe: two agents alternate
     // sender/receiver for 3000 episodes (1500 per direction), 1/8 token
     // drops, receiver acts by SAMPLING its posterior and never sees the
     // true type. Probe at this budget: advantage 0.52, sharpness 0.83.

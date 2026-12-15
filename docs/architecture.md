@@ -16,7 +16,7 @@ dyad deterministically and to score and verify its evidence.
 |---|---|
 | `ald-learners` | `AgentPolicy`: sender logits `[16 types][32 tokens]` plus receiver logits `[32 tokens][16 types]`, softmax sampling, REINFORCE updates with running-mean baselines, deterministic serialization. The only learner. |
 | `ald-orchestrator` | `run_dyad`: manifest and admission gates, seed derivation, fold generation, joint training, frozen-policy test, artifact and evidence writes, journal, receipt. |
-| `ald-cli` | The `ala` binary: `run`, `analyze select|score`, `verify`, `manifest`, `journal`. |
+| `ald-cli` | The `ala` binary: `run`, `run-batch` (independent dyads on a thread pool), `analyze select|score` (per-dyad work pooled, output assembled in input order), `verify`, `manifest`, `journal`. |
 | `ald-scenario` | Deterministic case generation: 4 distinct candidate type codes and a target index per case; the five branch labels (`normal`, `disabled`, `constant`, `random`, `shuffled`). |
 | `ald-interventions` | Control-branch substitutions applied to a native distribution. |
 | `ald-analysis` | Ordinary-record predictors (uniform, validation-majority, transcript-only, task-history, ordinary-record-softmax), validation selection, dyad primaries, paired control contrasts, simultaneous bounds, invalidity bounds, cohort t-interval and bootstrap. |

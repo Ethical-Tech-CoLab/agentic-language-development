@@ -14,9 +14,14 @@ ala run --manifest <path> --cohort <C> --kind <K> --index <N>
         [--drop-probability NUM/DEN]
         [--active-sender-tokens 8|16|32]
         [--held-out-types 12,13,14,15]
+ala run-batch --manifest <path> --cohort <C> --kind <K>
+        --indices <N|N-M|N,M,...> --evidence-root <dir>
+        [--jobs N]   (default: up to 8 workers)
+        (all other flags exactly as `run`)
 ala analyze select|score --dyad <dir>... --cohort <C> --out <path>
         [--selection <path>] [--coverage F]
         [--bootstrap-seed S] [--bootstrap-resamples N] [--attempted N]
+        [--jobs N]   (default: up to 8 workers)
 ala verify <evidence.sqlite>
 ala manifest --protocol-version <1|2>
 ala journal --journal <path> --line <json>
@@ -27,6 +32,35 @@ dropped `--dyad` would corrupt the cohort count). `analyze` refuses
 to overwrite an existing `--out` file. `run` also rejects any repeated
 flag with exit code 2 (a duplicated `--drop-probability` would otherwise
 silently run the wrong ablation).
+
+`run-batch` executes a set of independent dyads on a thread pool
+through the identical `run` path, so per-dyad artifacts are
+byte-identical to serial `run` invocations; only receipt wall times
+and root journal interleaving differ. Receipts print in index order,
+followed by one `BATCH OK` line. Every dyad is attempted; failures
+report per index and the command exits 1. Within one dyad, training
+stays sequential: episodes update shared policy tables, so there is
+no safe intra-dyad parallelism. `analyze select|score` likewise runs
+its per-dyad work on the pool and assembles output in input order,
+byte-identical to `--jobs 1`. Journal appends are serialized by a
+process lock inside the orchestrator, which keeps the hash chain
+valid under `run-batch`. Concurrent separate `ala run` processes
+against one evidence root remain unsupported: parallel execution
+goes through one batch process.
+Worker sizing is portable and runtime-derived. The pool uses only
+`std` threads (no OS-specific code, no extra dependency). The
+default is `min(detected CPUs, 8)`, where detection is the standard
+`available_parallelism` query: it respects affinity masks and, on
+Linux, cgroup CPU quotas, so laptops, servers, containers, and CI
+runners each size themselves. `--jobs 0` means every detected CPU
+with no cap; any positive `--jobs N` is used verbatim; `--jobs 1`
+is the serial schedule. The cap of 8 exists because dyads are
+I/O-heavy and filesystem contention eventually eats the CPU gain.
+Measured on one 30-core macOS host: 30 standard dyads took 7.0s at
+`--jobs 1`, 1.6s at `--jobs 8`, and 4.9s at `--jobs 30`. Treat
+those numbers as a single-host data point, not a rule for your
+machine; raise `--jobs` for compute-heavy development workloads or
+fast storage, lower it on throttled or shared filesystems.
 
 The canonical manifest is `protocols/ala-lv-execution-manifest.v2.json`
 (see `protocols/README.md` for why v1 is retained frozen). It must
@@ -98,32 +132,25 @@ absent or empty.
 
 | Variable | Type | Default |
 |---|---|---|
-| `ALD_DTSF_PORT` | Positive integer (1–65535) | `4123` |
-| `ALD_TWIN_PACKS_DIR` | Path | `./twin-packs` |
 | `ALD_DEPLOYMENT_MODE` | `prototype` or `research-grade` | `prototype` |
 | `ALD_EVIDENCE_DIR` | Path | `./evidence` |
 | `ALD_DATABASE_PATH` | Path | `./evidence/evidence.sqlite` |
-| `ALD_SIGNER_SEEDS_FILE` | Path (optional) | none |
 | `ALD_LOG_LEVEL` | `debug`, `info`, `warn`, or `error` | `info` |
-| `ALD_ANCHOR_CLASS` | String | `simulated` |
-| `ALD_BASE_NETWORK` | String | `base-sepolia` |
-| `ALD_BASE_RPC_URL_FILE` | Path (optional) | none |
-| `ALD_ANCHOR_KEY_FILE` | Path (optional) | none |
 
-Invalid ports, deployment modes, and log levels fail loading with a
-named error instead of falling back silently.
+Invalid deployment modes and log levels fail loading with a
+named error instead of falling back silently. Unknown variables
+are ignored: the contract covers only the keys above.
 
 ## Secret handling
 
 - Secret values never appear directly in environment variables.
   `load_runtime_environment` rejects `ALD_RUN_SIGNER_SEEDS_JSON`,
-  `ALD_BASE_RPC_URL`, and `ALD_ANCHOR_KEY` outright; supply the
-  corresponding `*_FILE` paths instead, materialized by `fort` in
-  files mode.
+  `ALD_BASE_RPC_URL`, and `ALD_ANCHOR_KEY` outright. Those names are
+  retained as a fail-closed guard for embedder hosts: a direct secret
+  value in the process environment exits 2 before any write. No dyad
+  run reads a secret, a wallet, or an RPC credential.
 - Do not commit `.env` files; the repository ignores `.env` and
   `.env.*`.
-- The default anchor class is `simulated`: no wallet, RPC credential,
-  or chain transaction is used by any dyad run.
 - Evidence artifacts contain no secret material: seeds derive case
   streams and are recorded only through their public derivation
   inputs (cohort, kind, index, role, partition).
@@ -161,6 +188,4 @@ Per-path toolchain requirements:
 | Path | Toolchain |
 |---|---|
 | `cargo build`/`test`, `ala` run/analyze/verify/manifest/journal | Rust (pinned toolchain, see `rust-toolchain.toml`) |
-| `scripts/validate-*.py` | Python ≥3.13 via `uv sync --locked` (numpy/scipy only) |
-| `scripts/regen_score_fixtures.py` | Any Python 3 (stdlib only) |
-| `scripts/*.sh` | bash + curl/git; `ala-archive-dyad.sh` needs GNU tar + sha256sum or fallbacks; `ala-watchdog.sh` is Linux-only (`/proc`, procps `ps`) |
+| `scripts/*.sh` | bash + curl/git; `ala-archive-dyad.sh` needs GNU tar + sha256sum or fallbacks |

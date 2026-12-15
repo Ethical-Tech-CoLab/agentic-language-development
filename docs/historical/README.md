@@ -11,7 +11,7 @@ and other TypeScript-era paths are intentionally stale — no `packages/`
 directory exists in the Rust tree. The one pointer that still resolves
 is `e03-design-simulation.json`'s `registrationFacingReceipt`,
 `reports/research/statistical-validation.tsv`, which remains tracked
-and test-checked (see `scripts/tests/test_statistics_vs_rust.py`).
+as a locked receipt.
 
 ## Learner contracts (moved from `contracts/`)
 

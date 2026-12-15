@@ -385,8 +385,8 @@ mod tests {
     }
 
     #[test]
-    fn crosscheck_values_for_python_port() {
-        // Locked for scripts/tests/test_statistics_vs_rust.py.
+    fn crosscheck_values_locked() {
+        // Locked regression constants.
         assert!((quantile_sorted(&[0.0, 1.0, 2.0, 3.0, 4.0], 0.025).unwrap() - 0.1).abs() < 1e-15);
         assert!((quantile_sorted(&[0.0, 1.0, 2.0, 3.0, 4.0], 0.975).unwrap() - 3.9).abs() < 1e-15);
         let sample = [0.24, 0.26, 0.25, 0.23, 0.27];

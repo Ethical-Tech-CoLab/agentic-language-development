@@ -263,10 +263,9 @@ mod tests {
     }
 
     #[test]
-    fn crosscheck_values_for_python_port() {
-        // Locked for scripts/tests/test_statistics_vs_rust.py (scipy agrees
-        // to these tolerances; Acklam/bisection are approximate by design;
-        // Acklam errs ~1.6e-9 here, hence 1e-8).
+    fn crosscheck_values_locked() {
+        // Locked regression values and tolerances; Acklam/bisection are
+        // approximate by design (Acklam errs ~1.6e-9 here, hence 1e-8).
         assert!((normal_quantile(0.975).unwrap() - 1.959_963_984_540_054).abs() < 1e-8);
         assert!((student_t_quantile(0.975, 10).unwrap() - 2.228_138_851_986_274).abs() < 1e-9);
         assert!(
