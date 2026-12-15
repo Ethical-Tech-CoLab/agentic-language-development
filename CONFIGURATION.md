@@ -188,6 +188,4 @@ Per-path toolchain requirements:
 | Path | Toolchain |
 |---|---|
 | `cargo build`/`test`, `ala` run/analyze/verify/manifest/journal | Rust (pinned toolchain, see `rust-toolchain.toml`) |
-| `scripts/validate-*.py` | Python ≥3.13 via `uv sync --locked` (numpy/scipy only) |
-| `scripts/regen_score_fixtures.py` | Any Python 3 (stdlib only) |
-| `scripts/*.sh` | bash + curl/git; `ala-archive-dyad.sh` needs GNU tar + sha256sum or fallbacks; `ala-watchdog.sh` is Linux-only (`/proc`, procps `ps`) |
+| `scripts/*.sh` | bash + curl/git; `ala-archive-dyad.sh` needs GNU tar + sha256sum or fallbacks |

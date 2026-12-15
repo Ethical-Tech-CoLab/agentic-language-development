@@ -11,11 +11,10 @@
 *.sqlite-wal
 
 # Regenerable reports. NOTE: reports/research/statistical-validation.tsv is
-# tracked (tested receipt); this rule does not untrack it.
+# tracked (locked receipt); this rule does not untrack it.
 /reports/
 
-# Python sidecar (uv-managed) and local-only scratch.
-.venv/
+# Local-only scratch.
 .env
 .env.*
 !.env.example
@@ -23,4 +22,3 @@
 **/tickets/
 /artifacts/
 .artifacts/
-__pycache__/
