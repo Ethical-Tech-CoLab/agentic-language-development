@@ -17,7 +17,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-rust-version = "1.87"
+rust-version = "1.100"
 
 [workspace.lints.clippy]
 pedantic = "warn"
